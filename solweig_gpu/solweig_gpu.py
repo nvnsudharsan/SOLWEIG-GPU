@@ -401,6 +401,16 @@ def run_utci_tiles(
     save_ta: bool = False,
     save_wind: bool = False,
     band_interleave: bool = False,
+    use_met_radiation_components: str = "auto",
+    met_time_is_standard: Optional[bool] = None,
+    utc_offset_hours: Optional[float] = None,
+    date_source: str = "auto",
+    solar_time_reference: Optional[str] = None,
+    solar_time_shift_minutes: Optional[float] = None,
+    posture: str = "standing",
+    human_abs_shortwave: Optional[float] = None,
+    human_abs_longwave: Optional[float] = None,
+    leaf_on: str = "window",
 ) -> None:
     """
     Run UTCI (and optional outputs) for tiles in the preprocessing directory.
@@ -421,12 +431,39 @@ def run_utci_tiles(
 
         band_interleave:
             Band-interleaved, tiled, compressed output GeoTIFFs (fast per-hour reads);
-            default False keeps GDAL's default layout."""
+            default False keeps GDAL's default layout.
+
+        use_met_radiation_components, met_time_is_standard, utc_offset_hours, date_source:
+            v2 options, see :func:`thermal_comfort`. Here ``met_time_is_standard=None`` and
+            ``date_source='auto'`` are resolved per tile from the metfile name: files written
+            by the own-met path (``metfile_<x>_<y>.txt``) -> standard time / met-file date;
+            ERA5/WRF metfiles (``metfile_<x>_<y>_<YYYY-MM-DD>.txt``) -> pre-v2 behaviour.
+            ``solar_time_reference=None`` likewise -> 'timestamp' for own-met metfiles,
+            'interval_end' for ERA5/WRF metfiles.
+            ``solar_time_shift_minutes``: see :func:`thermal_comfort`; no inference.
+            ``posture``, ``human_abs_shortwave``, ``human_abs_longwave`` (TRIAL): see
+            :func:`thermal_comfort`.
+            ``leaf_on``: see :func:`thermal_comfort`."""
     import os
     import numpy as np
     import torch
     from .device import empty_cache, get_device
     from .utci_process import compute_utci, map_files_by_key, map_windcoeff_files_by_key
+    from .met_options import is_own_met_metfile, RADIATION_COMPONENT_MODES, DATE_SOURCES
+    from .sun_position import SOLAR_TIME_REFERENCES, validate_solar_time_shift
+
+    solar_time_shift_minutes = validate_solar_time_shift(solar_time_shift_minutes)
+    from .utci_process import resolve_posture
+    resolve_posture(posture, human_abs_shortwave, human_abs_longwave)  # validate before the tile loop
+    from .utci_process import validate_leaf_on
+    validate_leaf_on(leaf_on)
+    if solar_time_reference is not None and solar_time_reference not in SOLAR_TIME_REFERENCES:
+        raise ValueError(f"solar_time_reference must be one of {SOLAR_TIME_REFERENCES} or None")
+
+    if use_met_radiation_components not in RADIATION_COMPONENT_MODES:
+        raise ValueError(f"use_met_radiation_components must be one of {RADIATION_COMPONENT_MODES}")
+    if date_source not in DATE_SOURCES:
+        raise ValueError(f"date_source must be one of {DATE_SOURCES}")
 
     base_output_path = os.path.join(base_path, "output_folder")
     input_met = os.path.join(preprocess_dir, "metfiles")
@@ -478,6 +515,17 @@ def run_utci_tiles(
 
         met_file_data = np.loadtxt(met_file_path, skiprows=1, delimiter=' ')
 
+        own_met = is_own_met_metfile(met_file_path)
+        tile_met_time_is_standard = own_met if met_time_is_standard is None else bool(met_time_is_standard)
+        if date_source == "auto":
+            tile_date_source = "auto" if own_met else "selected_date"
+        else:
+            tile_date_source = date_source
+        if solar_time_reference is None:
+            tile_solar_ref = "timestamp" if own_met else "interval_end"
+        else:
+            tile_solar_ref = solar_time_reference
+
         compute_utci(
             building_dsm_path,
             tree_path,
@@ -501,6 +549,16 @@ def run_utci_tiles(
             save_ta=save_ta,
             save_wind=save_wind,
             band_interleave=band_interleave,
+            use_met_radiation_components=use_met_radiation_components,
+            met_time_is_standard=tile_met_time_is_standard,
+            utc_offset_hours=utc_offset_hours,
+            date_source=tile_date_source,
+            solar_time_reference=tile_solar_ref,
+            solar_time_shift_minutes=solar_time_shift_minutes,
+            posture=posture,
+            human_abs_shortwave=human_abs_shortwave,
+            human_abs_longwave=human_abs_longwave,
+            leaf_on=leaf_on,
         )
         empty_cache()
 
@@ -533,6 +591,16 @@ def thermal_comfort(
     save_ta=False,
     save_wind=False,
     band_interleave=False,
+    use_met_radiation_components="auto",
+    met_time_is_standard=None,
+    utc_offset_hours=None,
+    date_source="auto",
+    solar_time_reference=None,
+    solar_time_shift_minutes=None,
+    posture="standing",
+    human_abs_shortwave=None,
+    human_abs_longwave=None,
+    leaf_on="window",
 ):
     """
     Main function to compute urban thermal comfort using the SOLWEIG-GPU model.
@@ -644,9 +712,90 @@ def thermal_comfort(
             band, which makes hour-by-hour mosaics of many tiles much faster; files are
             about half the size. Default False keeps GDAL's default layout.
 
+        use_met_radiation_components:
+            v2. How the met file's Kdiff (DHI, col 21) and Kdir (DNI, col 22) are used:
+              - 'auto' (default): per daytime step, use them when both are present
+                (not -999/NaN), >= 0, DHI <= GHI*1.05+5, and |GHI - (DHI + DNI*sin(alt))|
+                is within max(20 W/m2, 8 % GHI) (15 % for zenith >= 75 deg); otherwise use
+                the GHI-based Reindl estimate. Files with -999 (e.g. ERA5/WRF metfiles)
+                therefore behave exactly as before.
+              - 'always': use them for every daytime step (error if missing/negative).
+              - 'never': ignore them (bit-for-bit pre-v2 behaviour).
+
+        met_time_is_standard:
+            v2. True: met-file times are local STANDARD time; the solar geometry uses the
+            zone's standard UTC offset (DST removed). False: pre-v2 (offset incl. DST).
+            None (default): True when ``use_own_met`` else False.
+
+        utc_offset_hours:
+            v2. Explicit UTC offset (hours) overriding the timezone lookup, e.g. -7 for
+            Phoenix. Default None.
+
+        date_source:
+            v2. Date used for the timezone offset and output timestamps:
+            'met_file' (from iy/id), 'selected_date' (pre-v2), or 'auto' (default:
+            'met_file' for own met files with a plausible iy year, else 'selected_date').
+            The solar geometry always uses the met file's iy/id. A warning is printed if
+            ``selected_date_str`` disagrees with the met file.
+
+        solar_time_reference:
+            v2. Time at which the sun position (and everything derived from it: shadows,
+            radiation split, closure check, Tg) is evaluated for each met row:
+              - 'interval_end': half a timestep before the row time (original UMEP
+                convention; rows are averages over the interval ending at the timestamp).
+              - 'timestamp': at the row time (instantaneous data, e.g. NSRDB rows at hh:30).
+            None (default): 'timestamp' when ``use_own_met`` else 'interval_end'.
+
+        solar_time_shift_minutes:
+            Optional float in [-120, 120]. If given, the sun is evaluated at
+            row time + shift minutes and this overrides ``solar_time_reference`` for the
+            solar geometry (0 == 'timestamp'; -30 == 'interval_end' for hourly rows;
+            -15 for Meteosat-based TMY cities). Use
+            :func:`solweig_gpu.met_options.lookup_solar_time_shift` to read a per-city
+            table. Only solar geometry / radiation split move; Ta/RH/wind rows, Tg time
+            axis (dectime), jday, altmax/SNUP and output timestamps stay at row time.
+            Default None (solar_time_reference decides).
+
+        posture:
+            TRIAL. 'standing' (default, pre-v2 bit-identical: Fup 0.06, Fside 0.22,
+            Fcyl 0.28, height 1.1 m) or 'sitting' (Fup = Fside = 1/6, Fcyl 0.20, height 0.75 m,
+            constant ``utci_process.SITTING_HEIGHT_M``). The sitting values come
+            from the SOLWEIG documentation and are UNVERIFIED. The height only sets the
+            ground-view-factor search distances (round(h) m and round(20h) m).
+
+        human_abs_shortwave, human_abs_longwave:
+            TRIAL. Optional overrides of the body absorptivities absK (default 0.70)
+            and absL (default 0.95; ISO 7726 quotes 0.97), each in (0, 1].
+
+        leaf_on:
+            'window' (default, pre-v2: trees leaf-on only for 97 < DOY < 300, a
+            northern-hemisphere season; leaf-off direct-beam transmissivity 0.5) or 'always'
+            (same as utci_process.conifer_bool = True: leaf-on every day, transmissivity 0.03).
+            Use 'always' for the global summer-day runs (southern-hemisphere and tropical cities).
+
     Returns:
         None
     """
+    from .met_options import RADIATION_COMPONENT_MODES, DATE_SOURCES
+    if use_met_radiation_components not in RADIATION_COMPONENT_MODES:
+        raise ValueError(f"use_met_radiation_components must be one of {RADIATION_COMPONENT_MODES}")
+    if date_source not in DATE_SOURCES:
+        raise ValueError(f"date_source must be one of {DATE_SOURCES}")
+    if met_time_is_standard is None:
+        met_time_is_standard = bool(use_own_met)
+    if date_source == "auto" and not use_own_met:
+        date_source = "selected_date"
+    from .sun_position import SOLAR_TIME_REFERENCES, validate_solar_time_shift
+    solar_time_shift_minutes = validate_solar_time_shift(solar_time_shift_minutes)
+    from .utci_process import resolve_posture
+    resolve_posture(posture, human_abs_shortwave, human_abs_longwave)  # validate before preprocessing
+    from .utci_process import validate_leaf_on
+    validate_leaf_on(leaf_on)
+    if solar_time_reference is None:
+        solar_time_reference = "timestamp" if use_own_met else "interval_end"
+    if solar_time_reference not in SOLAR_TIME_REFERENCES:
+        raise ValueError(f"solar_time_reference must be one of {SOLAR_TIME_REFERENCES}")
+
     windcoeff_folder = None
     if ERA_5_z0_find:
         try:
@@ -698,4 +847,14 @@ def thermal_comfort(
         save_ta=save_ta,
         save_wind=save_wind,
         band_interleave=band_interleave,
+        use_met_radiation_components=use_met_radiation_components,
+        met_time_is_standard=met_time_is_standard,
+        utc_offset_hours=utc_offset_hours,
+        date_source=date_source,
+        solar_time_reference=solar_time_reference,
+        solar_time_shift_minutes=solar_time_shift_minutes,
+        posture=posture,
+        human_abs_shortwave=human_abs_shortwave,
+        human_abs_longwave=human_abs_longwave,
+        leaf_on=leaf_on,
     )

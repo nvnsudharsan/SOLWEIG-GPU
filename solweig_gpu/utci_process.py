@@ -30,12 +30,14 @@ from timezonefinder import TimezoneFinder
 import pytz
 import datetime
 from .Tgmaps_v1 import Tgmaps_v1
-from .sun_position import Solweig_2015a_metdata_noload
+from .sun_position import Solweig_2015a_metdata_noload, validate_solar_time_shift
 from .shadow import create_patches, is_current_svf_cache, svf_calculator
 from .solweig import Solweig_2022a_calc, clearnessindex_2013b
 from .calculate_utci import utci_calculator
 from .calculate_wbgt import isobaric_wet_bulb_temperature_from_rh, black_globe_temperature
 from .geotiff import geotiff_creation_options
+from .met_options import (select_radiation_components, format_radiation_summary,
+                          resolve_utc_offset, resolve_simulation_date, band_timestamps)
 import os
 import re
 import zipfile
@@ -66,9 +68,64 @@ elvis = 0
 usevegdem = 1
 onlyglobal = 1
 
+# ---------------------------------------------------------------------------
+# Body posture (TRIAL): 'standing' = the constants above (pre-v2, bit-identical).
+# 'sitting' values follow the SOLWEIG docs page (umep-dev.github.io/solweig/physics/tmrt/;
+# UNVERIFIED, no primary citation for the sitting numbers):
+# Fup = Fside = 1/6 (code value 0.166666; 1/6 used so 2*Fup + 4*Fside == 1), Fcyl = 0.20,
+# centre-of-gravity height ~0.6 x standing height.
+# ``height`` only sets the ground-view-factor search distances: first = round(height) m and
+# second = round(20*height) m (converted to pixels in solweig.sunonsurface_2018a), i.e. how far
+# around the person ground/wall surfaces contribute to gvfLup/gvfalb (Lup, Kup and their
+# directional parts). It does not change shadows or sky view factors.
+# ---------------------------------------------------------------------------
+STANDING_HEIGHT_M = 1.1
+SITTING_HEIGHT_M = 0.75   # m; UMEP parametersforsolweig.json 'Sitting' height (TRIAL; overridable by editing this constant)
+POSTURES = {
+    "standing": {"Fup": Fup, "Fside": Fside, "Fcyl": Fcyl, "height": STANDING_HEIGHT_M},
+    "sitting": {"Fup": 1.0 / 6.0, "Fside": 1.0 / 6.0, "Fcyl": 0.20, "height": SITTING_HEIGHT_M},
+}
+
+
+def resolve_posture(posture="standing", human_abs_shortwave=None, human_abs_longwave=None):
+    """
+    Validate posture/absorptivity options and return the constants used (TRIAL).
+
+    Returns:
+        dict with keys posture, Fup, Fside, Fcyl, height, absK, absL (Python floats; the
+        'standing' defaults are the module constants, so pre-v2 results are bit-identical).
+    """
+    if posture not in POSTURES:
+        raise ValueError(f"posture must be one of {tuple(POSTURES)}, got {posture!r}")
+    out = {"posture": posture, **POSTURES[posture], "absK": absK, "absL": absL}
+    for key, val in (("absK", human_abs_shortwave), ("absL", human_abs_longwave)):
+        if val is None:
+            continue
+        name = "human_abs_shortwave" if key == "absK" else "human_abs_longwave"
+        if isinstance(val, bool) or not isinstance(val, (int, float, np.integer, np.floating)):
+            raise TypeError(f"{name} must be a number in (0, 1] or None, got {type(val).__name__}")
+        val = float(val)
+        if not np.isfinite(val) or not 0.0 < val <= 1.0:
+            raise ValueError(f"{name} must be in (0, 1], got {val!r}")
+        out[key] = val
+    return out
+
+
 firstdayleaf = 97
 lastdayleaf = 300
 conifer_bool = False
+
+# Leaf-on handling: 'window' = pre-v2 (deciduous, leaf-on only for
+# firstdayleaf < DOY < lastdayleaf, a northern-hemisphere season; leaf-off trees use
+# transmissivity 0.5). 'always' = same as conifer_bool=True: trees always leaf-on, direct-beam
+# transmissivity transVeg = 0.03 every day (recommended for global summer-day runs).
+LEAF_ON_MODES = ("window", "always")
+
+
+def validate_leaf_on(leaf_on):
+    if leaf_on not in LEAF_ON_MODES:
+        raise ValueError(f"leaf_on must be one of {LEAF_ON_MODES}, got {leaf_on!r}")
+    return leaf_on
 
 # geotiff_creation_options lives in .geotiff (no heavy imports); re-exported here for backwards compatibility
 def load_raster_to_tensor(dem_path):
@@ -328,7 +385,11 @@ def load_cached_svf_outputs(building_dsm_path: str, number: str):
 
 def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path, landcover_path, windcoeff_path, met_file,
                 output_path,number,selected_date_str,save_tmrt=False,save_svf=False, save_kup=False,save_kdown=False,save_lup=False,
-                save_ldown=False,save_shadow=False,save_wbgt=False,save_ta=False,save_wind=False, band_interleave=False):
+                save_ldown=False,save_shadow=False,save_wbgt=False,save_ta=False,save_wind=False, band_interleave=False,
+                use_met_radiation_components="auto", met_time_is_standard=False, utc_offset_hours=None,
+                date_source="selected_date", solar_time_reference="interval_end",
+                solar_time_shift_minutes=None, posture="standing", human_abs_shortwave=None,
+                human_abs_longwave=None, leaf_on="window"):
     """
     Compute UTCI and related thermal comfort outputs for a single tile.
     
@@ -358,6 +419,46 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
         save_wind (bool): Save diagnostic wind speed field
         band_interleave (bool): Write the output GeoTIFFs band-interleaved, tiled and compressed
             (see :func:`geotiff_creation_options`); default False keeps GDAL's default layout.
+        use_met_radiation_components (str): v2. 'auto' (default) uses the met file's Kdiff (DHI,
+            col 21) and Kdir (DNI, col 22) for each daytime step where they pass the checks in
+            :func:`solweig_gpu.met_options.select_radiation_components`, else the GHI-based
+            Reindl estimate; 'always' uses them for every daytime step (error if missing);
+            'never' ignores them (exact pre-v2 behaviour).
+        met_time_is_standard (bool): v2. True -> met times are local STANDARD time, use the
+            zone's standard UTC offset (no DST). Default False = pre-v2 (offset incl. DST).
+        utc_offset_hours (float or None): v2. Explicit UTC offset override (hours); wins over
+            the timezone lookup and ``met_time_is_standard``.
+        date_source (str): v2. Date used for the timezone offset and output timestamps:
+            'selected_date' (default, pre-v2), 'met_file' (iy/id of the met rows) or 'auto'
+            ('met_file' if iy is a plausible year). The solar geometry always uses iy/id.
+        solar_time_reference (str): v2. 'interval_end' (default, pre-v2): sun evaluated half a
+            timestep before each row time (UMEP convention for interval averages, e.g. ERA5).
+            'timestamp': sun at the row time itself (instantaneous data such as NSRDB hh:30 rows).
+            Affects altitude/azimuth/zenith and therefore shadows, radiation split, Perez sky,
+            the day/night gate and the radiation closure check consistently (jday, altmax,
+            SNUP and the Tg time axis are row-time based under both settings).
+        solar_time_shift_minutes (float or None): If given, overrides
+            ``solar_time_reference`` for the sun position: sun at row time + shift minutes
+            (0 == 'timestamp'; -30 == 'interval_end' for hourly rows; -15 for Meteosat TMY).
+            Range [-120, 120]. Only the solar geometry (and what derives from it) moves; met
+            rows (Ta, RH, wind, radiation values) and row-time quantities (jday, dectime ->
+            Tg time axis, altmax, SNUP, leafon, output timestamps) do not.
+        posture (str): TRIAL. 'standing' (default; Fup 0.06, Fside 0.22, Fcyl 0.28,
+            height 1.1 m; pre-v2 bit-identical) or 'sitting' (Fup = Fside = 1/6, Fcyl 0.20,
+            height SITTING_HEIGHT_M = 0.75 m). Sitting values are from the SOLWEIG docs and are
+            UNVERIFIED. Height only changes the ground-view-factor search distances.
+        human_abs_shortwave, human_abs_longwave (float or None): TRIAL. Override the
+            body absorptivities absK (default 0.70) and absL (default 0.95; ISO 7726 quotes 0.97),
+            range (0, 1]. absL also appears in the Tmrt denominator (Sstr / (absL*SBC)).
+        leaf_on (str): 'window' (default, pre-v2 bit-identical: leaf-on only for
+            97 < DOY < 300, leaf-off transmissivity 0.5) or 'always' (= conifer_bool True:
+            trees leaf-on every day, direct-beam transmissivity 0.03). Sky view factors use
+            0.03 in both modes.
+        Note: this low-level function cannot tell own-met from ERA5/WRF input, so its time
+        defaults (met_time_is_standard=False, date_source='selected_date') are pre-v2; the
+        radiation default 'auto' is identical to pre-v2 for files whose Kdiff/Kdir are -999
+        (all ERA5/WRF metfiles). Pass use_met_radiation_components='never' for a fully
+        pre-v2 call. run_utci_tiles/thermal_comfort resolve own-met defaults themselves.
 
     Returns:
         None: Outputs are saved as GeoTIFF files in output_path
@@ -368,6 +469,12 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
         - UTCI is always computed and saved
         - Other outputs are optional based on save_* flags
     """
+    solar_time_shift_minutes = validate_solar_time_shift(solar_time_shift_minutes)  # fail before I/O
+    body = resolve_posture(posture, human_abs_shortwave, human_abs_longwave)        # TRIAL
+    validate_leaf_on(leaf_on)
+    print(f"[INFO] Posture: {body['posture']} (Fup={body['Fup']:.6g}, Fside={body['Fside']:.6g}, "
+          f"Fcyl={body['Fcyl']:.6g}, height={body['height']:.6g} m, absK={body['absK']:.6g}, "
+          f"absL={body['absL']:.6g})" + ("" if body['posture'] == "standing" else " [TRIAL, unverified constants]"))
     a, dataset = load_raster_to_tensor(building_dsm_path)
     temp1, dataset2 = load_raster_to_tensor(tree_path)
     temp2, dataset3 = load_raster_to_tensor(dem_path)
@@ -446,7 +553,8 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
             lc_class[i, :] = [float(x) for x in ln.split()[1:]]  # cols 1-6
     # Landcover warnings
     
-    base_date = datetime.datetime.strptime(selected_date_str, "%Y-%m-%d")
+    # v2: date used for timezone offset + output timestamps (pre-v2: always selected_date_str)
+    base_date, date_source_used = resolve_simulation_date(selected_date_str, met_file, date_source)
     rows, cols = a.shape
     geotransform = dataset.GetGeoTransform()
     scale = 1 / geotransform[1]
@@ -493,11 +601,28 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
     tf = TimezoneFinder()
     timezone_name = tf.timezone_at(lat=lat, lng=lon) or "UTC"
     local_tz = pytz.timezone(timezone_name)
-    # Use a sample date (today or specific) to get current UTC offset
-    local_dt = local_tz.localize(base_date)
-    utc = local_dt.utcoffset().total_seconds() / 3600
-    print(f"[INFO] Timezone: {timezone_name}, UTC offset: {utc} hours")
-    YYYY, altitude, azimuth, zen, jday, leafon, dectime, altmax = Solweig_2015a_metdata_noload(met_file, location, utc)
+    # v2: offset precedence: utc_offset_hours > met_time_is_standard (no DST) > pre-v2
+    # (localize(base_date).utcoffset(), which includes DST).
+    utc, utc_desc = resolve_utc_offset(timezone_name, base_date, met_time_is_standard=met_time_is_standard,
+                                       utc_offset_hours=utc_offset_hours)
+    print(f"[INFO] Timezone: {timezone_name}, UTC offset: {utc} hours ({utc_desc}; date {base_date.date().isoformat()} from {date_source_used})")
+    YYYY, altitude, azimuth, zen, jday, leafon, dectime, altmax = Solweig_2015a_metdata_noload(
+        met_file, location, utc, solar_time_reference=solar_time_reference,
+        solar_time_shift_minutes=solar_time_shift_minutes)
+    if solar_time_shift_minutes is not None:
+        print(f"[INFO] Solar geometry: sun at row time {float(solar_time_shift_minutes):+g} min "
+              f"(solar_time_shift_minutes overrides solar_time_reference={solar_time_reference!r})")
+    else:
+        print(f"[INFO] Solar geometry reference: {solar_time_reference} "
+              f"({'sun at row time' if solar_time_reference == 'timestamp' else 'sun half a timestep before row time'})")
+    sun_at_or_after_row = (solar_time_shift_minutes >= 0) if solar_time_shift_minutes is not None \
+        else (solar_time_reference == "timestamp")
+    if sun_at_or_after_row and met_file.shape[0] > 1 and np.all(met_file[:, 3] == 0):
+        print("[WARNING] sun evaluated at/after the row time (solar_time_reference='timestamp' or "
+              "solar_time_shift_minutes >= 0) but every met row has imin=0. Files in the UMEP "
+              "convention (values averaged over the interval ENDING at the timestamp, e.g. UMEP MetPreprocessor "
+              "or ERA5-derived metfiles) need solar_time_reference='interval_end'; 'timestamp' is meant for "
+              "instantaneous rows such as NSRDB at hh:30.")
     temp1[temp1 < 0.] = 0.
     vegdem = temp1 + temp2
     vegdem2 = torch.add(temp1 * 0.25, temp2)
@@ -562,6 +687,15 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
     radG = torch.tensor(met_file[:, 14], device=device)
     radD = torch.tensor(met_file[:, 21], device=device)
     radI = torch.tensor(met_file[:, 22], device=device)
+    # v2: per-timestep choice between met-file DHI/DNI and the GHI-based estimate.
+    # Decided on CPU from the numpy met array and the model's solar altitude (no GPU sync).
+    use_file_rad, radD_used, radI_used, rad_info = select_radiation_components(
+        met_file[:, 14], met_file[:, 21], met_file[:, 22], altitude[0], mode=use_met_radiation_components)
+    print(format_radiation_summary(rad_info))
+    if use_file_rad.any():
+        # cleaned values (tiny negatives -> 0, DHI <= GHI) on file steps; identical elsewhere
+        radD = torch.tensor(radD_used, device=device)
+        radI = torch.tensor(radI_used, device=device)
     P = torch.tensor(met_file[:, 12], device=device)
     Ws = torch.tensor(met_file[:, 9], device=device)
 
@@ -583,7 +717,7 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
         wbt_np = isobaric_wet_bulb_temperature_from_rh(p=P_np * 1000.0, T=Ta_np + 273.15, rh=RH_np, phase='liquid', method='Romps',limit=True)
         wbt = torch.tensor(wbt_np, device=device, dtype=Ta.dtype)
     # Prepare leafon based on vegetation type
-    if conifer_bool:
+    if conifer_bool or leaf_on == "always":   # leaf_on='always' == conifer_bool
         leafon = torch.ones((1, DOY.shape[0]), device=device)
     else:
         leafon = torch.zeros((1, DOY.shape[0]), device=device)
@@ -594,14 +728,25 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
         leafon[0, leaf_bool] = 1
     psi = leafon * transVeg
     psi[leafon == 0] = 0.5
+    n_off = int((leafon == 0).sum().item())
+    print(f"[INFO] Trees: leaf_on={'always (conifer)' if (conifer_bool or leaf_on == 'always') else 'window 97<DOY<300'}; "
+          f"{DOY.shape[0] - n_off} rows leaf-on (transmissivity {transVeg:g}), {n_off} rows leaf-off (0.5)")
     Twater = []
-    height = 1.1
+    height = body["height"]  # 1.1 for standing (pre-v2), SITTING_HEIGHT_M for sitting
     height = torch.tensor(height, device=device)
     #first = torch.round(torch.tensor(height, device=device))
     first = torch.round(height.clone().detach().to(device))
     if first == 0.:
         first = torch.tensor(1., device=device)
     second = torch.round(height * 20.)
+    # sunonsurface_2018a needs round(second*scale) >= 1 pixel, otherwise it fails with
+    # an UnboundLocalError / division by zero (pre-existing for standing at pixels > ~44 m; for
+    # sitting at > ~26 m). Fail early with a clear message instead (no change for working inputs).
+    if float(torch.round(second * scale)) < 1:
+        raise ValueError(
+            f"Pixel size {1 / scale:g} m is too coarse for the ground-view-factor search radius "
+            f"{float(second):g} m (posture={body['posture']}, height={body['height']:g} m); "
+            "use a finer grid or a standing posture.")
     if len(Ta) == 1:
         timestepdec = 0
     else:
@@ -673,8 +818,8 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
         Tmrt, Kdown, Kup, Ldown, Lup, Tg, ea, esky, I0, CI, shadow, firstdaytime, timestepdec, timeadd, \
         Tgmap1, Tgmap1E, Tgmap1S, Tgmap1W, Tgmap1N, Keast, Ksouth, Kwest, Knorth, Least, Lsouth, Lwest, Lnorth, \
         KsideI, TgOut1, TgOut, radIout, radDout, Lside, Lsky_patch_characteristics, CI_Tg, CI_TgG, KsideD, dRad, Kside = Solweig_2022a_calc(
-            i, a, scale, rows, cols, svf, svfN, svfW, svfE, svfS, svfveg, svfNveg, svfEveg, svfSveg, svfWveg, svfaveg, svfEaveg, svfSaveg, svfWaveg, svfNaveg, vegdsm, vegdsm2, albedo_b, absK, absL, ewall, Fside, Fup, Fcyl,
-            altitude[0][i], azimuth[0][i], zen[0][i], jday[0][i], usevegdem, onlyglobal, buildings, location, psi[0][i], landcover, lcgrid, dectime[i], altmax[0][i], dirwalls, walls, cyl, elvis, Ta[i], RH[i], radG[i], radD[i], radI[i], P[i],
+            i, a, scale, rows, cols, svf, svfN, svfW, svfE, svfS, svfveg, svfNveg, svfEveg, svfSveg, svfWveg, svfaveg, svfEaveg, svfSaveg, svfWaveg, svfNaveg, vegdsm, vegdsm2, albedo_b, body["absK"], body["absL"], ewall, body["Fside"], body["Fup"], body["Fcyl"],
+            altitude[0][i], azimuth[0][i], zen[0][i], jday[0][i], usevegdem, (0 if use_file_rad[i] else onlyglobal), buildings, location, psi[0][i], landcover, lcgrid, dectime[i], altmax[0][i], dirwalls, walls, cyl, elvis, Ta[i], RH[i], radG[i], radD[i], radI[i], P[i],
             amaxvalue, bush, Twater, TgK, Tstart, alb_grid, emis_grid, TgK_wall, Tstart_wall, TmaxLST, TmaxLST_wall, first, second, svfalfa, svfbuveg, firstdaytime, timeadd, timestepdec, Tgmap1, Tgmap1E, Tgmap1S, Tgmap1W, Tgmap1N,
             CI, TgOut1, diffsh, shmat, vegshmat, vbshvegshmat, anisotropic_sky, asvf, patch_option)
         # Create matrices for meteorological parameters for the current time step
@@ -740,6 +885,9 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
     if save_wind:
         Wind_all = np.array(Wind_all)
 
+    # v2: band 'Time' metadata; identical to pre-v2 labels when date_source_used == 'selected_date'
+    band_time = band_timestamps(met_file, base_date, date_source_used)
+
     # Write a multi-band GeoTIFF for UTCI (each band corresponds to one time step)
     driver = gdal.GetDriverByName('GTiff')
     create_options = geotiff_creation_options(band_interleave)
@@ -752,10 +900,7 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
         out_band = out_dataset.GetRasterBand(band + 1)
         out_band.WriteArray(UTCI_all[band])
         out_band.FlushCache()
-        hour = int(hours[band].cpu().item())
-        minute = int(minu[band].cpu().item())
-        timestamp = base_date.replace(hour=hour, minute=minute).isoformat()
-        out_band.SetMetadata({'Time': timestamp})
+        out_band.SetMetadata({'Time': band_time[band]})
     out_dataset = None
     # Optionally, you can similarly write TMRT to a single multi-band file:
     if save_tmrt:
@@ -768,10 +913,7 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
             out_band = out_dataset_op.GetRasterBand(band + 1)
             out_band.WriteArray(TMRT_all[band])
             out_band.FlushCache()
-            hour = int(hours[band].cpu().item())
-            minute = int(minu[band].cpu().item())
-            timestamp = base_date.replace(hour=hour, minute=minute).isoformat()
-            out_band.SetMetadata({'Time': timestamp})
+            out_band.SetMetadata({'Time': band_time[band]})
         out_dataset_op = None
 
     if save_svf and not svf_cache_available:
@@ -810,10 +952,7 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
             out_band = out_dataset_op.GetRasterBand(band + 1)
             out_band.WriteArray(Kup_all[band])
             out_band.FlushCache()
-            hour = int(hours[band].cpu().item())
-            minute = int(minu[band].cpu().item())
-            timestamp = base_date.replace(hour=hour, minute=minute).isoformat()
-            out_band.SetMetadata({'Time': timestamp})
+            out_band.SetMetadata({'Time': band_time[band]})
         out_dataset_op = None
     if save_kdown:
         out_file_path_op = os.path.join(output_path, f'Kdown_{number}.tif')
@@ -825,10 +964,7 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
             out_band = out_dataset_op.GetRasterBand(band + 1)
             out_band.WriteArray(Kdown_all[band])
             out_band.FlushCache()
-            hour = int(hours[band].cpu().item())
-            minute = int(minu[band].cpu().item())
-            timestamp = base_date.replace(hour=hour, minute=minute).isoformat()
-            out_band.SetMetadata({'Time': timestamp})
+            out_band.SetMetadata({'Time': band_time[band]})
         out_dataset_op = None
     if save_lup:
         out_file_path_op = os.path.join(output_path, f'Lup_{number}.tif')
@@ -840,10 +976,7 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
             out_band = out_dataset_op.GetRasterBand(band + 1)
             out_band.WriteArray(Lup_all[band])
             out_band.FlushCache()
-            hour = int(hours[band].cpu().item())
-            minute = int(minu[band].cpu().item())
-            timestamp = base_date.replace(hour=hour, minute=minute).isoformat()
-            out_band.SetMetadata({'Time': timestamp})
+            out_band.SetMetadata({'Time': band_time[band]})
         out_dataset_op = None
     if save_ldown:
         out_file_path_op = os.path.join(output_path, f'Ldown_{number}.tif')
@@ -855,10 +988,7 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
             out_band = out_dataset_op.GetRasterBand(band + 1)
             out_band.WriteArray(Ldown_all[band])
             out_band.FlushCache()
-            hour = int(hours[band].cpu().item())
-            minute = int(minu[band].cpu().item())
-            timestamp = base_date.replace(hour=hour, minute=minute).isoformat()
-            out_band.SetMetadata({'Time': timestamp})
+            out_band.SetMetadata({'Time': band_time[band]})
         out_dataset_op = None
     if save_shadow:
         out_file_path_op = os.path.join(output_path, f'Shadow_{number}.tif')
@@ -870,10 +1000,7 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
             out_band = out_dataset_op.GetRasterBand(band + 1)
             out_band.WriteArray(Shadow_all[band])
             out_band.FlushCache()
-            hour = int(hours[band].cpu().item())
-            minute = int(minu[band].cpu().item())
-            timestamp = base_date.replace(hour=hour, minute=minute).isoformat()
-            out_band.SetMetadata({'Time': timestamp})
+            out_band.SetMetadata({'Time': band_time[band]})
         out_dataset_op = None
     if save_wbgt:
         out_file_path_op = os.path.join(output_path, f'WBGT_{number}.tif')
@@ -885,10 +1012,7 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
             out_band = out_dataset_op.GetRasterBand(band + 1)
             out_band.WriteArray(wbgt_all[band])
             out_band.FlushCache()
-            hour = int(hours[band].cpu().item())
-            minute = int(minu[band].cpu().item())
-            timestamp = base_date.replace(hour=hour, minute=minute).isoformat()
-            out_band.SetMetadata({'Time': timestamp})
+            out_band.SetMetadata({'Time': band_time[band]})
         out_dataset_op = None
 
     if save_ta:
@@ -901,10 +1025,7 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
             out_band = out_dataset_op.GetRasterBand(band + 1)
             out_band.WriteArray(Ta_all[band])
             out_band.FlushCache()
-            hour = int(hours[band].cpu().item())
-            minute = int(minu[band].cpu().item())
-            timestamp = base_date.replace(hour=hour, minute=minute).isoformat()
-            out_band.SetMetadata({'Time': timestamp})
+            out_band.SetMetadata({'Time': band_time[band]})
         out_dataset_op = None
 
     if save_wind:
@@ -917,10 +1038,7 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
             out_band = out_dataset_op.GetRasterBand(band + 1)
             out_band.WriteArray(Wind_all[band])
             out_band.FlushCache()
-            hour = int(hours[band].cpu().item())
-            minute = int(minu[band].cpu().item())
-            timestamp = base_date.replace(hour=hour, minute=minute).isoformat()
-            out_band.SetMetadata({'Time': timestamp})
+            out_band.SetMetadata({'Time': band_time[band]})
         out_dataset_op = None
 
     # Clean up datasets
