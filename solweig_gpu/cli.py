@@ -97,57 +97,6 @@ def main():
     parser.add_argument('--band_interleave', type=str2bool, default=False,
                         help='Write output GeoTIFFs band-interleaved, tiled and compressed (fast per-hour reads, half the size); default False')
 
-    # Radiation components / time handling (v2)
-    parser.add_argument('--use_met_radiation_components', choices=['auto', 'always', 'never'], default='auto',
-                        help="Use met-file Kdiff (DHI) / Kdir (DNI): 'auto' (default; per hour when valid, "
-                             "else GHI-based estimate), 'always', or 'never' (pre-v2 behaviour)")
-    parser.add_argument('--met_time_is_standard', type=str2bool, default=None,
-                        help='Met-file times are local standard time (ignore DST for the UTC offset). '
-                             'Default: True with --use_own_met True, else False (True/False)')
-    parser.add_argument('--utc_offset_hours', type=float, default=None,
-                        help='Explicit UTC offset in hours for the solar geometry (overrides timezone lookup)')
-    parser.add_argument('--date_source', choices=['auto', 'met_file', 'selected_date'], default='auto',
-                        help="Date for timezone offset and output timestamps: 'auto' (default; met-file iy/id "
-                             "for own met files), 'met_file', or 'selected_date' (--date; pre-v2 behaviour)")
-
-    parser.add_argument('--solar_time_reference', choices=['interval_end', 'timestamp'], default=None,
-                        help="When the sun is evaluated for each met row: 'timestamp' (at the row time; "
-                             "instantaneous data such as NSRDB hh:30) or 'interval_end' (half a timestep "
-                             "earlier; original UMEP convention). Default: timestamp for own met, else interval_end")
-
-    def _shift_type(v):
-        from .sun_position import validate_solar_time_shift
-        try:
-            return validate_solar_time_shift(float(v))
-        except (TypeError, ValueError) as e:
-            raise argparse.ArgumentTypeError(str(e))
-
-    parser.add_argument('--solar_time_shift_minutes', type=_shift_type, default=None,
-                        help='Evaluate the sun at row time + this many minutes (-120..120); overrides '
-                             '--solar_time_reference for the solar geometry (e.g. 0 for GOES/Himawari/PVGIS, '
-                             '-15 for Meteosat-based TMY rows at hh:30)')
-
-    # Body posture / absorptivities (TRIAL)
-    def _abs_type(v):
-        try:
-            x = float(v)
-        except ValueError:
-            raise argparse.ArgumentTypeError(f"not a number: {v!r}")
-        if not (0.0 < x <= 1.0):
-            raise argparse.ArgumentTypeError(f"must be in (0, 1], got {v}")
-        return x
-
-    parser.add_argument('--posture', choices=['standing', 'sitting'], default='standing',
-                        help="TRIAL: body posture for Tmrt ('standing' default; 'sitting' uses unverified "
-                             "SOLWEIG-doc constants Fup=Fside=1/6, Fcyl=0.20, height 0.75 m)")
-    parser.add_argument('--human_abs_shortwave', type=_abs_type, default=None,
-                        help='TRIAL: body shortwave absorptivity absK in (0,1] (default 0.70)')
-    parser.add_argument('--human_abs_longwave', type=_abs_type, default=None,
-                        help='TRIAL: body longwave absorptivity absL in (0,1] (default 0.95; ISO 7726: 0.97)')
-    parser.add_argument('--leaf_on', choices=['window', 'always'], default='window',
-                        help="Tree leaf-on: 'window' (default, pre-v2, 97<DOY<300) or 'always' (= conifer_bool, "
-                             "transmissivity 0.03 every day)")
-
     args = parser.parse_args()
 
     # Validation logic
@@ -202,14 +151,4 @@ def main():
         save_ta=args.save_ta,
         save_wind=args.save_wind,
         band_interleave=args.band_interleave,
-        use_met_radiation_components=args.use_met_radiation_components,
-        met_time_is_standard=args.met_time_is_standard,
-        utc_offset_hours=args.utc_offset_hours,
-        date_source=args.date_source,
-        solar_time_reference=args.solar_time_reference,
-        solar_time_shift_minutes=args.solar_time_shift_minutes,
-        posture=args.posture,
-        human_abs_shortwave=args.human_abs_shortwave,
-        human_abs_longwave=args.human_abs_longwave,
-        leaf_on=args.leaf_on,
     )

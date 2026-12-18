@@ -14,8 +14,6 @@ at the left/top edge of the later tile and ends at the right/bottom edge of the 
 * Middle cut (this module): each tile keeps only its own half of every overlap, so both bad edges are
   dropped and each kept pixel has at least ``overlap // 2`` pixels of context on that side.
 
-Tested on Buenos Aires and Abu Dhabi at 3 m (4 km x 4 km, 2 x 2 tiles of 700 px vs. one untiled run):
-the worst seam column/row went from 48-83 % of pixels off by > 0.5 K (last tile wins) to 0.1-0.7 %.
 
 Usage
 -----

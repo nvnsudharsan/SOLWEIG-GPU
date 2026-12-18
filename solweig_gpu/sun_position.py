@@ -902,25 +902,7 @@ def set_to_range(var, min_interval, max_interval):
         var = var + max_interval
     return var
 
-SOLAR_TIME_REFERENCES = ("interval_end", "timestamp")
-SOLAR_TIME_SHIFT_RANGE_MIN = (-120.0, 120.0)
-
-
-def validate_solar_time_shift(shift):
-    """Return ``shift`` as float (or None); raise TypeError/ValueError if invalid."""
-    if shift is None:
-        return None
-    if isinstance(shift, bool) or not isinstance(shift, (int, float, np.integer, np.floating)):
-        raise TypeError(f"solar_time_shift_minutes must be a number or None, got {type(shift).__name__}")
-    shift = float(shift)
-    lo, hi = SOLAR_TIME_SHIFT_RANGE_MIN
-    if not np.isfinite(shift) or not lo <= shift <= hi:
-        raise ValueError(f"solar_time_shift_minutes must be within [{lo:g}, {hi:g}] minutes, got {shift!r}")
-    return shift
-
-
-def Solweig_2015a_metdata_noload(inputdata, location, UTC, solar_time_reference="interval_end",
-                                 solar_time_shift_minutes=None):
+def Solweig_2015a_metdata_noload(inputdata, location, UTC):
     """
     Process meteorological data and calculate solar geometry for each time step.
     
@@ -931,17 +913,6 @@ def Solweig_2015a_metdata_noload(inputdata, location, UTC, solar_time_reference=
         inputdata (np.ndarray): Meteorological data array
         location (dict): Geographic location (latitude, longitude, altitude)
         UTC (float): UTC offset in hours
-        solar_time_reference (str): v2. 'interval_end' (default, original UMEP convention):
-            row time marks the END of an averaging interval, sun evaluated at
-            ``it:imin - dt/2``. 'timestamp': rows are instantaneous, sun evaluated at
-            ``it:imin`` itself. Only the per-row altitude/azimuth/zenith change; jday,
-            dectime, altmax (daily maximum) and leafon do not depend on it.
-        solar_time_shift_minutes (float or None): v2 (Part H). If given, overrides
-            ``solar_time_reference``: the sun is evaluated at row time + shift minutes
-            (absolute w.r.t. the row timestamp; 0 == 'timestamp', -dt/2 == 'interval_end',
-            e.g. -30 for hourly rows, -15 for Meteosat-based TMY). Seconds are kept.
-            Crossing midnight/year boundaries is handled by datetime arithmetic; jday,
-            dectime, altmax and leafon stay tied to the row date/time.
     
     Returns:
         tuple: (Met, altitude, azimuth, zen, jday, I0, CI, Twater, TgK, Tstart, 
@@ -958,10 +929,7 @@ def Solweig_2015a_metdata_noload(inputdata, location, UTC, solar_time_reference=
     data_len = len(met[:, 0])
     dectime = met[:, 1]+met[:, 2] / 24 + met[:, 3] / (60*24.)
     dectimemin = met[:, 3] / (60*24.)
-    if solar_time_reference not in SOLAR_TIME_REFERENCES:
-        raise ValueError(f"solar_time_reference must be one of {SOLAR_TIME_REFERENCES}, got {solar_time_reference!r}")
-    solar_time_shift_minutes = validate_solar_time_shift(solar_time_shift_minutes)
-    if data_len == 1 or solar_time_reference == "timestamp" or solar_time_shift_minutes is not None:
+    if data_len == 1:
         halftimestepdec = 0
     else:
         halftimestepdec = (dectime[1] - dectime[0]) / 2.
@@ -1009,22 +977,13 @@ def Solweig_2015a_metdata_noload(inputdata, location, UTC, solar_time_reference=
         half = datetime.timedelta(days=halftimestepdec)
         H = datetime.timedelta(hours=met[i, 2])
         M = datetime.timedelta(minutes=met[i, 3])
-        if solar_time_shift_minutes is None:
-            YMDHM = YMD + H + M - half
-            time['year'] = YMDHM.year
-            time['month'] = YMDHM.month
-            time['day'] = YMDHM.day
-            time['hour'] = YMDHM.hour
-            time['min'] = YMDHM.minute
-            sun = sun_position(time, location)
-        else:
-            # Absolute shift relative to the row time; separate dict so the
-            # seconds do not leak into the altmax search (which uses ``time`` with sec=0)
-            YMDHM = YMD + H + M + datetime.timedelta(minutes=solar_time_shift_minutes)
-            tshift = dict(time)
-            tshift.update(year=YMDHM.year, month=YMDHM.month, day=YMDHM.day, hour=YMDHM.hour,
-                          min=YMDHM.minute, sec=YMDHM.second + YMDHM.microsecond / 1e6)
-            sun = sun_position(tshift, location)
+        YMDHM = YMD + H + M - half
+        time['year'] = YMDHM.year
+        time['month'] = YMDHM.month
+        time['day'] = YMDHM.day
+        time['hour'] = YMDHM.hour
+        time['min'] = YMDHM.minute
+        sun = sun_position(time, location)
         sun_zenith = float(np.asarray(sun['zenith']).squeeze())
         sun_azimuth = float(np.asarray(sun['azimuth']).squeeze())
         if (sun_zenith > 89.0) and (sun_zenith <= 90.0):

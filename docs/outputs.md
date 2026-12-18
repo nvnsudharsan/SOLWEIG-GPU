@@ -242,8 +242,7 @@ for tall buildings: about `2 * height / tan(10°) / resolution` pixels.
 ### Simple merge with `gdal.BuildVRT` (shows lines at tile seams)
 
 `gdal.BuildVRT` draws later tiles on top of earlier ones, so each tile's wrong left/top edge is kept and
-shows up as a straight line along every seam (at 3 m, up to about half the pixels of a seam line are off
-by more than 0.5 K in the afternoon). Prefer `merge_tiles` above. The example is kept for reference.
+shows up as a straight line along every seam. Prefer `merge_tiles` above; this example is kept for reference.
 
 ### UTCI tile merging example (BuildVRT)
 
