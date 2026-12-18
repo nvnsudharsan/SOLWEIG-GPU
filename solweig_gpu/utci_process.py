@@ -66,6 +66,34 @@ elvis = 0
 usevegdem = 1
 onlyglobal = 1
 
+# Use met-file Kdiff (col 21, DHI) and Kdir (col 22, DNI) when both are given (> -999).
+# If either is missing (-999, -9999, or NaN), fall back to splitting global radiation (onlyglobal = 1).
+MET_MISSING = -999.0
+
+
+def met_radiation_rows(met_file):
+    """Return a boolean array: True for met rows that give both Kdiff (col 21) and Kdir (col 22)."""
+    met_file = np.atleast_2d(np.asarray(met_file, dtype=float))
+    kdiff, kdir = met_file[:, 21], met_file[:, 22]
+    return np.isfinite(kdiff) & np.isfinite(kdir) & (kdiff > MET_MISSING) & (kdir > MET_MISSING)
+
+
+def check_met_date(met_file, selected_date_str):
+    """Raise ValueError if the first met row (year col 0, day of year col 1) is not selected_date_str."""
+    met_file = np.atleast_2d(np.asarray(met_file, dtype=float))
+    sel = datetime.datetime.strptime(selected_date_str, "%Y-%m-%d")
+    year, doy = int(met_file[0, 0]), int(met_file[0, 1])
+    if (year, doy) != (sel.year, sel.timetuple().tm_yday):
+        try:
+            met_date = (datetime.datetime(year, 1, 1) + datetime.timedelta(days=doy - 1)).date().isoformat()
+        except (ValueError, OverflowError):
+            met_date = "invalid"
+        raise ValueError(
+            f"Met file date (year {year}, day of year {doy} = {met_date}) does not match "
+            f"selected_date_str {selected_date_str} (day of year {sel.timetuple().tm_yday}). "
+            "Set selected_date_str to the date of the first row of the met file.")
+
+
 firstdayleaf = 97
 lastdayleaf = 300
 conifer_bool = False
@@ -367,7 +395,11 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
         - Outputs are multi-band rasters (one band per hour)
         - UTCI is always computed and saved
         - Other outputs are optional based on save_* flags
+        - The first met row must be on selected_date_str, otherwise a ValueError is raised
+        - Rows that give both Kdiff (DHI) and Kdir (DNI) use them directly; other rows estimate
+          them from global radiation (see :func:`met_radiation_rows`)
     """
+    check_met_date(met_file, selected_date_str)
     a, dataset = load_raster_to_tensor(building_dsm_path)
     temp1, dataset2 = load_raster_to_tensor(tree_path)
     temp2, dataset3 = load_raster_to_tensor(dem_path)
@@ -560,8 +592,19 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
     Ta = torch.tensor(met_file[:, 11], device=device)
     RH = torch.tensor(met_file[:, 10], device=device)
     radG = torch.tensor(met_file[:, 14], device=device)
-    radD = torch.tensor(met_file[:, 21], device=device)
-    radI = torch.tensor(met_file[:, 22], device=device)
+    # Rows giving both Kdiff and Kdir use them (onlyglobal = 0 for that row); tiny negatives -> 0.
+    # Other rows keep their original values and onlyglobal = 1, exactly as before.
+    use_met_rad = met_radiation_rows(met_file)
+    radD_np = np.where(use_met_rad, np.maximum(met_file[:, 21], 0.0), met_file[:, 21])
+    radI_np = np.where(use_met_rad, np.maximum(met_file[:, 22], 0.0), met_file[:, 22])
+    radD = torch.tensor(radD_np, device=device)
+    radI = torch.tensor(radI_np, device=device)
+    n_one = int(np.sum((met_file[:, 21] > MET_MISSING) != (met_file[:, 22] > MET_MISSING)))
+    print(f"[INFO] Radiation: met-file Kdiff/Kdir used for {int(use_met_rad.sum())} of {len(use_met_rad)} rows; "
+          "other rows split global radiation into diffuse/direct in the model")
+    if n_one:
+        print(f"[WARNING] {n_one} met rows give only one of Kdiff/Kdir; both are needed, so those rows "
+              "use the model's own split of global radiation")
     P = torch.tensor(met_file[:, 12], device=device)
     Ws = torch.tensor(met_file[:, 9], device=device)
 
@@ -674,7 +717,7 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
         Tgmap1, Tgmap1E, Tgmap1S, Tgmap1W, Tgmap1N, Keast, Ksouth, Kwest, Knorth, Least, Lsouth, Lwest, Lnorth, \
         KsideI, TgOut1, TgOut, radIout, radDout, Lside, Lsky_patch_characteristics, CI_Tg, CI_TgG, KsideD, dRad, Kside = Solweig_2022a_calc(
             i, a, scale, rows, cols, svf, svfN, svfW, svfE, svfS, svfveg, svfNveg, svfEveg, svfSveg, svfWveg, svfaveg, svfEaveg, svfSaveg, svfWaveg, svfNaveg, vegdsm, vegdsm2, albedo_b, absK, absL, ewall, Fside, Fup, Fcyl,
-            altitude[0][i], azimuth[0][i], zen[0][i], jday[0][i], usevegdem, onlyglobal, buildings, location, psi[0][i], landcover, lcgrid, dectime[i], altmax[0][i], dirwalls, walls, cyl, elvis, Ta[i], RH[i], radG[i], radD[i], radI[i], P[i],
+            altitude[0][i], azimuth[0][i], zen[0][i], jday[0][i], usevegdem, (0 if use_met_rad[i] else onlyglobal), buildings, location, psi[0][i], landcover, lcgrid, dectime[i], altmax[0][i], dirwalls, walls, cyl, elvis, Ta[i], RH[i], radG[i], radD[i], radI[i], P[i],
             amaxvalue, bush, Twater, TgK, Tstart, alb_grid, emis_grid, TgK_wall, Tstart_wall, TmaxLST, TmaxLST_wall, first, second, svfalfa, svfbuveg, firstdaytime, timeadd, timestepdec, Tgmap1, Tgmap1E, Tgmap1S, Tgmap1W, Tgmap1N,
             CI, TgOut1, diffsh, shmat, vegshmat, vbshvegshmat, anisotropic_sky, asvf, patch_option)
         # Create matrices for meteorological parameters for the current time step

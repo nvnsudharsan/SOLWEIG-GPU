@@ -216,7 +216,35 @@ plt.show()
 
 If your simulation generated multiple tiles, you may want to merge them into a single raster for easier visualization and analysis.
 
-### UTCI tile merging example
+### Recommended: `merge_tiles` (middle cut of each overlap)
+
+Each tile is run with an extra `overlap` strip to the right and below, so neighbouring tiles overlap. A tile
+cannot see past its own edge, so the first few pixels inside every tile edge are wrong (missing shadows and
+walls from outside the tile). `merge_tiles` keeps only each tile's own half of every overlap, which drops the
+wrong edge pixels of both tiles:
+
+```python
+from solweig_gpu.merge_tiles import merge_tiles
+
+merge_tiles("path_to_base/output_folder", "UTCI", "UTCI_merged.tif")   # also TMRT, Shadow, ...
+```
+
+or from the command line:
+
+```bash
+python -m solweig_gpu.merge_tiles path_to_base/output_folder UTCI UTCI_merged.tif
+```
+
+`tile_size` and `overlap` are read from the tiles. The output has one band per time step with the `Time`
+metadata of the tiles, and is written one band at a time. Use an `overlap` of at least 100 px, and larger
+for tall buildings: about `2 * height / tan(10°) / resolution` pixels.
+
+### Simple merge with `gdal.BuildVRT` (shows lines at tile seams)
+
+`gdal.BuildVRT` draws later tiles on top of earlier ones, so each tile's wrong left/top edge is kept and
+shows up as a straight line along every seam. Prefer `merge_tiles` above; this example is kept for reference.
+
+### UTCI tile merging example (BuildVRT)
 
 ```python
 import os
