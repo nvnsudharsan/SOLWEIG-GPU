@@ -115,6 +115,12 @@ When `use_own_met=True`, you must provide the path to your custom meteorological
 
 !!! Note:
     It is recommended to create the meteorological file with the UMEP Met Processor tool: <https://umep-docs.readthedocs.io/en/latest/pre-processor/Meteorological%20Data%20MetPreprocessor.html>
+
+**Diffuse and direct radiation (`Kdiff`, `Kdir`):** If a met-file row has both `Kdiff` (DHI) and `Kdir` (DNI),
+the model uses them directly for that row (`Kdn ~= Kdiff + Kdir * cos(solar zenith)`). If either is missing
+(`-999`, `-9999`, or NaN), the model splits global radiation (`Kdn`) as before. ERA5 and WRF runs are unchanged.
+
+**Date check:** The first row of the met file (`iy`, `id`) must match `selected_date_str`, otherwise the run stops with an error.
     
 ### Using ERA5 or WRF Data 
 
