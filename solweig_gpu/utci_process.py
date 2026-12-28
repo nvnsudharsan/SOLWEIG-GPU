@@ -30,7 +30,7 @@ from timezonefinder import TimezoneFinder
 import pytz
 import datetime
 from .Tgmaps_v1 import Tgmaps_v1
-from .sun_position import Solweig_2015a_metdata_noload
+from .sun_position import Solweig_2015a_metdata_noload, check_met_time_reference
 from .shadow import create_patches, is_current_svf_cache, svf_calculator
 from .solweig import Solweig_2022a_calc, clearnessindex_2013b
 from .calculate_utci import utci_calculator
@@ -356,7 +356,8 @@ def load_cached_svf_outputs(building_dsm_path: str, number: str):
 
 def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path, landcover_path, windcoeff_path, met_file,
                 output_path,number,selected_date_str,save_tmrt=False,save_svf=False, save_kup=False,save_kdown=False,save_lup=False,
-                save_ldown=False,save_shadow=False,save_wbgt=False,save_ta=False,save_wind=False, band_interleave=False):
+                save_ldown=False,save_shadow=False,save_wbgt=False,save_ta=False,save_wind=False, band_interleave=False,
+                met_time_reference="interval_end"):
     """
     Compute UTCI and related thermal comfort outputs for a single tile.
     
@@ -375,6 +376,8 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
         output_path (str): Directory for saving output rasters
         number (str): Tile identifier (e.g., "0_0")
         selected_date_str (str): Date string (YYYY-MM-DD)
+        met_time_reference (str): 'interval_end' (default) or 'instant'; see
+            sun_position.Solweig_2015a_metdata_noload
         save_tmrt (bool): Save mean radiant temperature output
         save_svf (bool): Save sky view factor output
         save_kup (bool): Save upward shortwave radiation
@@ -400,6 +403,7 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
           them from global radiation (see :func:`met_radiation_rows`)
     """
     check_met_date(met_file, selected_date_str)
+    check_met_time_reference(met_time_reference)
     a, dataset = load_raster_to_tensor(building_dsm_path)
     temp1, dataset2 = load_raster_to_tensor(tree_path)
     temp2, dataset3 = load_raster_to_tensor(dem_path)
@@ -529,7 +533,8 @@ def compute_utci(building_dsm_path, tree_path, dem_path, walls_path, aspect_path
     local_dt = local_tz.localize(base_date)
     utc = local_dt.utcoffset().total_seconds() / 3600
     print(f"[INFO] Timezone: {timezone_name}, UTC offset: {utc} hours")
-    YYYY, altitude, azimuth, zen, jday, leafon, dectime, altmax = Solweig_2015a_metdata_noload(met_file, location, utc)
+    YYYY, altitude, azimuth, zen, jday, leafon, dectime, altmax = Solweig_2015a_metdata_noload(
+        met_file, location, utc, met_time_reference)
     temp1[temp1 < 0.] = 0.
     vegdem = temp1 + temp2
     vegdem2 = torch.add(temp1 * 0.25, temp2)

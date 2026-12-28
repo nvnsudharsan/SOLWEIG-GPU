@@ -902,7 +902,17 @@ def set_to_range(var, min_interval, max_interval):
         var = var + max_interval
     return var
 
-def Solweig_2015a_metdata_noload(inputdata, location, UTC):
+MET_TIME_REFERENCES = ("interval_end", "instant")
+
+
+def check_met_time_reference(met_time_reference):
+    """Raise ValueError unless met_time_reference is 'interval_end' or 'instant'."""
+    if met_time_reference not in MET_TIME_REFERENCES:
+        raise ValueError(f"met_time_reference must be one of {MET_TIME_REFERENCES}, got {met_time_reference!r}")
+    return met_time_reference
+
+
+def Solweig_2015a_metdata_noload(inputdata, location, UTC, met_time_reference="interval_end"):
     """
     Process meteorological data and calculate solar geometry for each time step.
     
@@ -913,6 +923,12 @@ def Solweig_2015a_metdata_noload(inputdata, location, UTC):
         inputdata (np.ndarray): Meteorological data array
         location (dict): Geographic location (latitude, longitude, altitude)
         UTC (float): UTC offset in hours
+        met_time_reference (str): How the time of each met row is read when placing the sun.
+            'interval_end' (default, UMEP convention): the row's values are averages or totals over
+            the timestep that ENDS at the row time (e.g. ERA5 ssrd), so the sun is computed at the
+            middle of that interval, row time minus half a timestep.
+            'instant': the row's values are taken AT the row time (e.g. TMY files, station
+            observations), so the sun is computed at the row time itself.
     
     Returns:
         tuple: (Met, altitude, azimuth, zen, jday, I0, CI, Twater, TgK, Tstart, 
@@ -925,12 +941,13 @@ def Solweig_2015a_metdata_noload(inputdata, location, UTC):
         - Handles multiple time steps efficiently
     """
 
+    check_met_time_reference(met_time_reference)
     met = inputdata
     data_len = len(met[:, 0])
     dectime = met[:, 1]+met[:, 2] / 24 + met[:, 3] / (60*24.)
     dectimemin = met[:, 3] / (60*24.)
-    if data_len == 1:
-        halftimestepdec = 0
+    if data_len == 1 or met_time_reference == "instant":
+        halftimestepdec = 0  # sun at the row time
     else:
         halftimestepdec = (dectime[1] - dectime[0]) / 2.
     time = dict()
