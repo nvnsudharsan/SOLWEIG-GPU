@@ -401,6 +401,7 @@ def run_utci_tiles(
     save_ta: bool = False,
     save_wind: bool = False,
     band_interleave: bool = False,
+    met_time_reference: str = "interval_end",
 ) -> None:
     """
     Run UTCI (and optional outputs) for tiles in the preprocessing directory.
@@ -417,6 +418,7 @@ def run_utci_tiles(
             Which outputs to save (UTCI is always saved).
         save_ta: Save diagnostic Ta field.
         save_wind: Save diagnostic wind field.
+        met_time_reference: 'interval_end' (default) or 'instant'; see :func:`thermal_comfort`.
     
 
         band_interleave:
@@ -501,6 +503,7 @@ def run_utci_tiles(
             save_ta=save_ta,
             save_wind=save_wind,
             band_interleave=band_interleave,
+            met_time_reference=met_time_reference,
         )
         empty_cache()
 
@@ -533,6 +536,7 @@ def thermal_comfort(
     save_ta=False,
     save_wind=False,
     band_interleave=False,
+    met_time_reference="interval_end",
 ):
     """
     Main function to compute urban thermal comfort using the SOLWEIG-GPU model.
@@ -644,9 +648,20 @@ def thermal_comfort(
             band, which makes hour-by-hour mosaics of many tiles much faster; files are
             about half the size. Default False keeps GDAL's default layout.
 
+        met_time_reference:
+            How the time in each met row is read when the sun position is computed.
+            'interval_end' (default, unchanged behaviour, UMEP convention): the row's values
+            are averages/totals over the timestep ending at the row time, as for ERA5
+            radiation, so the sun is placed half a timestep earlier (13:30 for a 14:00 row
+            of hourly data). 'instant': the values are for the row time itself, as in TMY
+            files or station observations, so the sun is placed at the row time.
+
     Returns:
         None
     """
+    from .sun_position import check_met_time_reference
+
+    check_met_time_reference(met_time_reference)
     windcoeff_folder = None
     if ERA_5_z0_find:
         try:
@@ -698,4 +713,5 @@ def thermal_comfort(
         save_ta=save_ta,
         save_wind=save_wind,
         band_interleave=band_interleave,
+        met_time_reference=met_time_reference,
     )

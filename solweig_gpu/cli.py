@@ -96,6 +96,10 @@ def main():
     parser.add_argument('--save_wind', type=str2bool, default=False, help='Save diagnostic wind speed output')
     parser.add_argument('--band_interleave', type=str2bool, default=False,
                         help='Write output GeoTIFFs band-interleaved, tiled and compressed (fast per-hour reads, half the size); default False')
+    parser.add_argument('--met_time_reference', choices=['interval_end', 'instant'], default='interval_end',
+                        help="How met row times are read for the sun position: 'interval_end' (default; values averaged "
+                             "over the timestep ending at the row time, e.g. ERA5; sun at row time minus half a timestep) "
+                             "or 'instant' (values at the row time, e.g. TMY or station data; sun at the row time)")
 
     args = parser.parse_args()
 
@@ -151,4 +155,5 @@ def main():
         save_ta=args.save_ta,
         save_wind=args.save_wind,
         band_interleave=args.band_interleave,
+        met_time_reference=args.met_time_reference,
     )
